@@ -6,8 +6,8 @@
 能否出现/多快出现. 用于「改编码方案后重跑一遍, 确认打字效果没退化」.
 
 判定标准 (与用户实际打字体验对齐):
-  - 词组: 打满自然码 rank <= 3 (第一页前三, 抬手就出)
-  - 单字: 打满自然码 rank <= 9 (第一页)
+  - 词组: 编码 = 每字前 4 笔 (不足 4 笔打全), 打满 rank <= 3 (第一页前三, 抬手就出)
+  - 单字: 打前 4 笔 (不足 4 笔打全) rank <= 9 (第一页)
   - 逐笔跟踪: 记录目标词「首次进入第一页」的笔数 (打多少笔能看见它)
   - 少打补全: 词组少打 1 笔, 目标词仍应进第一页
 
@@ -36,17 +36,21 @@ PHRASE_CASES = [
     "我们", "什么", "工作", "这个", "自己", "开始", "时间",
     # 双 5 笔部件
     "他们",
+    # v1.5 用户实测回归: 当只有 3 笔自然码, v1.4 按每字 4 笔打 nhznsnpz 零候选
+    "充当", "磁盘", "空间",
     # 8 笔标准长词
     "进行", "问题", "中国", "因为", "现在", "时候",
 ]
 
-# 单字: 字 + 期望 rank 上限 (默认 9). 自然码自动算.
-# "明"例外: szhh 前缀 332 字共享 (拥挤前缀, A′ 时代已标记), 日字头 4 笔 rank 10
-# = 第二页第一个, 属机制固有, 允许 rank<=10.
+# 单字: 字 + 期望 rank 上限 (默认 9). 编码 = 全码前 4 笔.
+# 拥挤前缀例外 (5^4=625 码装约 7000 字, 机制固有, 靠用户词典调频):
+#   明 szhh rank 10 (日字头); 共 hssh rank 15 (其/世/苦…同码, v1.5 用户实测反馈);
+#   社 nzsn rank 11 (礻旁: 神/视/礼/福/祖 同码).
+# 例外值只锁「不再变差」, 不代表期望.
 SINGLE_CASES = [
     ("和", 9), ("确", 9), ("当", 9), ("明", 10), ("们", 9), ("认", 9),
     ("第", 9), ("笔", 9), ("我", 9), ("国", 9), ("想", 9), ("经", 9),
-    ("她", 9), ("社", 9),
+    ("她", 9), ("社", 11), ("充", 9), ("共", 15),
 ]
 
 # 少打补全: (词, 少打几笔). 目标词仍应进第一页.
@@ -107,8 +111,9 @@ def main():
         if len(p) >= 3:
             phrase_codes[p[0]] = p[1]
 
-    # 单字自然码
-    single_codes = {ch: build.natural_code(ch, char_codes) for ch, _ in SINGLE_CASES}
+    # 单字: 全码前 4 笔
+    single_codes = {ch: (char_codes.get(ch) or "")[:build.FIXED_STROKES] or None
+                    for ch, _ in SINGLE_CASES}
     single_allow = {ch: allow for ch, allow in SINGLE_CASES}
 
     model = V.RankModel(entries, single_char_first=False)
@@ -117,12 +122,17 @@ def main():
     results = {"phrase": [], "single": [], "short": [], "excluded": []}
     failures = []
 
-    # ---- 词组连打 (打满自然码) + 逐笔首现 ----
+    # ---- 词组连打 (每字前 4 笔) + 逐笔首现 ----
     for w in PHRASE_CASES:
         code = phrase_codes.get(w)
         if not code:
             results["phrase"].append((w, None, None, None, None, "不在词组表"))
             failures.append(f"词组 {w} 不在词组表")
+            continue
+        expect = "".join(char_codes[c][:build.FIXED_STROKES] for c in w)
+        if code != expect:
+            results["phrase"].append((w, code, len(code), None, None, f"✗ 编码应为 {expect}"))
+            failures.append(f"词组 {w} 编码 {code} != 每字前 4 笔 {expect}")
             continue
         r, _ = model.rank(w, code)
         n_first, r_first = first_page_n(model, w, code)
@@ -132,12 +142,12 @@ def main():
             _, ahead = model.rank(w, code)
             failures.append(f"词组 {w} 打满 {code} rank={r} (期望<={PHRASE_RANK_MAX}) 挡:{'/'.join((ahead or [])[:5])}")
 
-    # ---- 单字自然码/偏旁 ----
+    # ---- 单字前 4 笔 ----
     for ch, allow in SINGLE_CASES:
         code = single_codes[ch]
         if not code:
-            results["single"].append((ch, None, None, None, "无自然码"))
-            failures.append(f"单字 {ch} 无自然码")
+            results["single"].append((ch, None, None, None, "无编码"))
+            failures.append(f"单字 {ch} 无编码")
             continue
         r, _ = model.rank(ch, code)
         ok = r is not None and r <= allow
@@ -199,14 +209,14 @@ def main():
     lines.append("")
     lines.append("| 类别 | 用例数 | 通过 | 失败 |")
     lines.append("|---|---|---|---|")
-    lines.append(f"| 词组连打 (打满自然码 rank≤{PHRASE_RANK_MAX}) | {len(results['phrase'])} | {len(results['phrase']) - sum(1 for x in results['phrase'] if x[-1].startswith('✗'))} | {sum(1 for x in results['phrase'] if x[-1].startswith('✗'))} |")
-    lines.append(f"| 单字自然码/偏旁 (rank≤{SINGLE_RANK_MAX}) | {len(results['single'])} | {len(results['single']) - sum(1 for x in results['single'] if x[-1].startswith('✗'))} | {sum(1 for x in results['single'] if x[-1].startswith('✗'))} |")
+    lines.append(f"| 词组连打 (每字前 4 笔 rank≤{PHRASE_RANK_MAX}) | {len(results['phrase'])} | {len(results['phrase']) - sum(1 for x in results['phrase'] if x[-1].startswith('✗'))} | {sum(1 for x in results['phrase'] if x[-1].startswith('✗'))} |")
+    lines.append(f"| 单字前 4 笔 (rank≤{SINGLE_RANK_MAX}) | {len(results['single'])} | {len(results['single']) - sum(1 for x in results['single'] if x[-1].startswith('✗'))} | {sum(1 for x in results['single'] if x[-1].startswith('✗'))} |")
     lines.append(f"| 少打补全 (rank≤{PAGE}) | {len(results['short'])} | {len(results['short']) - sum(1 for x in results['short'] if x[-1].startswith('✗'))} | {sum(1 for x in results['short'] if x[-1].startswith('✗'))} |")
     lines.append(f"| **合计** | **{total}** | **{passed}** | **{failed}** |")
     lines.append("")
-    lines.append("## 词组连打 (打满自然码)")
+    lines.append("## 词组连打 (每字前 4 笔)")
     lines.append("")
-    lines.append("| 词 | 自然码 | 笔数 | 打满 rank | 首次进第一页 | 结果 |")
+    lines.append("| 词 | 编码 | 笔数 | 打满 rank | 首次进第一页 | 结果 |")
     lines.append("|---|---|---|---|---|---|")
     for w, code, n, r, n_first, ok in results["phrase"]:
         if code is None:
@@ -214,9 +224,9 @@ def main():
         else:
             lines.append(f"| {w} | `{code}` | {n} | {r} | 第{n_first}笔" if n_first else f"| {w} | `{code}` | {n} | {r} | 未进 | {ok} |")
     lines.append("")
-    lines.append("## 单字自然码/偏旁")
+    lines.append("## 单字前 4 笔")
     lines.append("")
-    lines.append("| 字 | 自然码 | 笔数 | rank | 结果 |")
+    lines.append("| 字 | 编码 | 笔数 | rank | 结果 |")
     lines.append("|---|---|---|---|---|")
     for ch, code, n, r, ok in results["single"]:
         lines.append(f"| {ch} | `{code}` | {n} | {r} | {ok} |")

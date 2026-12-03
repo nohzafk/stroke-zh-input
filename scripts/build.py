@@ -40,14 +40,16 @@ PHRASE_MIN_FREQ = 50   # 词组过滤阈值: 雾凇权重列 (rime_ice_base.dict
 #   - 废弃 PHRASE_WEIGHT_FACTOR×10: 单字用字频表 10^5~10^7, 候选排序主键是剩余编码长度,
 #     词组打满编码即剩余 0 必在首位, 同码决胜时 jieba 高频词组仍领先多数单字, 无需放大.
 #     同码竞争例: 「日月」与「明」同码, 字频表单字权重高 → 打「明」8 笔出「明」, 正确.
-PHRASE_CODE_STROKES = 4  # 仅 encoder 公式兜底用 (v1.4 词组编码已改自然码; 造词优先走 stem 列,
-                            # 公式只在 stem 缺失时触发, 实际不生效 — 见 encoder_rules 注释)
+FIXED_STROKES = 4        # v1.5 固定笔数: 单字打前 4 笔 (不足 4 笔打全), 词组 = 每字前 4 笔连续串.
+                         # 取代 v1.4 自然码 (按首部件停笔 3~5 笔): 用户实测「充当」按每字 4 笔
+                         # 打不出 (当的自然码只有 3 笔), 规则因字而异, 用户记不住.
+PHRASE_CODE_STROKES = FIXED_STROKES  # encoder 造词公式每字取码数, 与词库词组同一规则
 PHRASE_MIN_CODE_LEN = 6  # 词组编码最短笔数. librime 排序主键是剩余编码长度升序:
                          # 输入 N 笔时, 编码恰好 N 笔的词条精确匹配 (remaining=0) 永远排在
-                         # 全码更长的单字补全候选前 (权重只是次级键). v1.4 自然码 3-5 笔 →
-                         # 2字词最短 6 笔, 4-5 笔词组(一个/一只)会抢占单字 4-5 笔前缀,
-                         # 把或/事/眼 等挤出第一页 (实测 4 笔命中率 98%→94%). v1.3 词组
-                         # 固定 8 笔所以无此问题. 6-7 笔词组权重另行打折 (见词组生成处).
+                         # 全码更长的单字补全候选前 (权重只是次级键). 每字前 4 笔下,
+                         # 含 1~3 笔字的词 (一个/十一) 码长 4-5 笔, 会抢占单字 4-5 笔前缀,
+                         # 把或/事/眼 等挤出第一页 (v1.4 实测 4 笔命中率 98%→94%), 故不收
+                         # (高频词例外, 见下). 6-7 笔词组权重另行打折 (见词组生成处).
 PHRASE_SHORT_FREQ_THRESHOLD = 10000  # 4-5 笔码高频词组放行阈值 (jieba 词频).
                          # 「第一」(第4笔+一1笔=5笔码) 等超高频词被排除线误杀 → 放行.
                          # 阈值 10000 = 22 个日常必打词 (一个/一些/一般/一定/第一/一下/
@@ -248,6 +250,9 @@ def load_char_freq(path):
     return freq
 
 
+TERMINAL_FLOOR = {}  # build_shortcodes 填: 4 笔码 -> 该码降权长字的最大权重+1 (终端字权重须高于它)
+
+
 def build_shortcodes(char_codes, freq, blocked):
     """高频字简码 (A1): 按 SHORTCODE_LEVELS 给字追加简码条目, 每个前缀发 PAGE_SIZE 个名额.
 
@@ -274,9 +279,39 @@ def build_shortcodes(char_codes, freq, blocked):
     返回 (entries, stats): entries = [(字, 简码, 权重)]
     """
     ranked = [c for c in sorted(freq, key=lambda c: (-freq[c], c)) if c in char_codes]
+    terminal_floor = TERMINAL_FLOOR
+    terminal_floor.clear()
     entries = []
     stats = {}
     for level in SHORTCODE_LEVELS:
+        if level == FIXED_STROKES:
+            # v1.5 固定 4 笔: 每个字的前 4 笔都是精确码, 不再只发 PAGE_SIZE 个名额 ——
+            # 第一页以外的字也排在所有补全候选之前, 翻页能找到, 位置可预测.
+            # 但仍要给全码正好 4 笔的字 (木/歹/扎) 留位: 它们没有更长的码可退.
+            # 做法: 前 (PAGE_SIZE - 词组占位 - 留位) 个长字用字频权重, 其余长字降权到
+            # 字频 ×1e-4, 并在 terminal_floor 里记下该码的降权最大值, 由调用方把
+            # 终端字权重抬到它之上 → 终端字稳在第一页, 长字之间仍按字频排序.
+            groups = defaultdict(list)
+            reserved = defaultdict(int)
+            for ch in ranked:
+                code = char_codes[ch]
+                if len(code) > level:
+                    groups[code[:level]].append(ch)
+                elif len(code) == level:
+                    reserved[code] += 1
+            n = 0
+            for prefix, cands in groups.items():
+                slots = max(PAGE_SIZE - blocked.get(prefix, 0) - reserved.get(prefix, 0), 0)
+                for i, ch in enumerate(cands):
+                    if i < slots or not reserved.get(prefix):
+                        w = freq[ch]
+                    else:
+                        w = max(1, freq[ch] // 10000)
+                        terminal_floor[prefix] = max(terminal_floor.get(prefix, 0), w + 1)
+                    entries.append((ch, prefix, w))
+                    n += 1
+            stats[level] = n
+            continue
         groups = defaultdict(list)
         reserved = defaultdict(int)
         for ch in ranked:                       # ranked 已按字频降序 → 组内自然有序
@@ -296,10 +331,9 @@ def build_shortcodes(char_codes, freq, blocked):
 
 
 def encoder_rules():
-    """自动造词公式兜底 (v1.4): 主路径是 stem 列 (自然码, 见 base_entries 的 stem),
-    UnityTableEncoder::TranslateWord 查到 stem 就直接用, 公式只在 stem 缺失时兜底.
-    公式仍是「每字前 4 笔」展开 (AaAb…), 与 v1.4 自然码不同 — 但 base 表 stem 列
-    对每个字都有值 (natural_code or 全码兜底), 公式路径实际不触发, 保留作安全网.
+    """自动造词公式: 每字前 FIXED_STROKES 笔 (AaAbAcAd…), 与词库词组编码同一规则.
+    取码来源是 base 表 stem 列 (= 全码, 见 base_entries); 全码不足 4 笔的字越界坐标
+    被 librime 跳过 (algo/encoder.cc:172) → 取全码, 与词库「不足 4 笔打全」一致.
     """
     letters = "ABCDEFGHIJKLMNOPQRST"           # 不用 U~Z: 那些是倒数索引
     strokes = "abcdefghijklmnopqrstuvwxyz"[:PHRASE_CODE_STROKES]
@@ -341,99 +375,9 @@ def load_rime_ice(path):
     return result
 
 
-# ============ 自然码 (v1.4 视觉块输入) ============
-# 每字一个自然码 = 整字全码的前缀, 由首部件决定:
-#   首部件 3~5 笔 → 打全部件 (确=石5笔, 明=日4笔, 当=⺌3笔)
-#   首部件 >5 笔或独体 → 打前 4 笔 (我/国/笔)
-#   首部件 <=2 笔 → 打前 4 笔 (认=讠人凑块, 们=亻门5笔由部件规则兜底)
-# 用户视觉块停笔 = 首部件或整块; 词组 = 每字自然码 + 空格分隔 (拼音式多音节).
-# 依据: 用户实测 (2026-08-17) 确/当/笔/认/们/我/第 的自然停笔规律.
-
-# 常用偏旁部首 (终止表): 拆字拆到这些就停 (部件 = 视觉块)
-BUSHOU = {
-    "一": 1, "人": 2, "亻": 2, "讠": 2, "阝": 2, "冫": 2, "亠": 2, "丷": 2,
-    "十": 2, "八": 2, "儿": 2, "几": 2, "刀": 2, "力": 2, "又": 2, "厶": 2,
-    "氵": 3, "扌": 3, "宀": 3, "艹": 3, "辶": 3, "口": 3, "土": 3, "女": 3,
-    "小": 3, "山": 3, "尸": 3, "广": 3, "门": 3, "彳": 3, "犭": 3, "饣": 3,
-    "弓": 3, "马": 3, "子": 3, "寸": 3, "工": 3, "大": 3, "也": 3, "夕": 3,
-    "木": 4, "日": 4, "月": 4, "火": 4, "王": 4, "心": 4, "礻": 4, "斤": 4,
-    "见": 4, "车": 4, "贝": 4, "水": 4, "牛": 4, "手": 4, "毛": 4, "气": 4,
-    "片": 4, "父": 4, "爪": 4, "风": 4, "斗": 4, "文": 4, "方": 4, "云": 4,
-    "元": 4, "天": 4, "太": 4, "少": 4, "户": 4, "支": 4, "不": 4, "止": 4,
-    "歹": 4, "比": 4, "中": 4, "石": 5, "田": 5, "禾": 5, "白": 5, "皮": 5,
-    "目": 5, "衤": 5, "钅": 5, "疒": 5, "立": 5, "穴": 5, "皿": 5, "生": 5,
-    "矢": 5, "示": 5, "瓜": 5, "鸟": 5, "龙": 5, "母": 5, "本": 5, "术": 5,
-    "正": 5, "甘": 5, "世": 5, "古": 5, "电": 5, "甲": 5, "申": 5, "由": 5,
-    "竹": 6, "米": 6, "羊": 6, "羽": 6, "耳": 6, "臣": 6, "自": 6, "至": 6,
-    "舌": 6, "舟": 6, "衣": 6, "西": 6, "页": 6, "血": 6, "虫": 6, "行": 6,
-    "色": 6, "言": 7, "走": 7, "足": 7, "酉": 7, "辛": 7, "辰": 7, "身": 7,
-    "谷": 7, "角": 7, "里": 7, "金": 8, "鱼": 8, "雨": 8, "青": 8, "其": 8,
-    "齿": 8, "隹": 8, "骨": 9, "鬼": 9, "食": 9, "音": 9, "首": 9, "高": 10,
-    "黑": 12, "鹿": 11,
-}
-
-_chaizi_map = None
-
-
-def load_chaizi():
-    """加载拆字表 (data/chaizi-jt.txt, kfcd/chaizi) -> {字: 首部件}"""
-    global _chaizi_map
-    if _chaizi_map is not None:
-        return _chaizi_map
-    _chaizi_map = {}
-    path = os.path.join(DATA, "chaizi-jt.txt")
-    if not os.path.exists(path):
-        return _chaizi_map
-    for line in open(path, encoding="utf-8"):
-        parts = line.rstrip("\n").split("\t")
-        if len(parts) >= 2 and len(parts[0]) == 1:
-            comps = parts[1].split()
-            if comps:
-                _chaizi_map.setdefault(parts[0], comps[0])
-    return _chaizi_map
-
-
-def first_component(ch, char_codes):
-    """返回 (首部件, 有效笔画数). 递归拆到偏旁表或不可拆.
-    首部件 <=2 笔 (主→丶) 用户不会按它停 → 退回整字 (按整字全码长处理)."""
-    split_map = load_chaizi()
-    cur = ch
-    seen = set()
-    for _ in range(6):
-        if cur in BUSHOU:
-            n = BUSHOU[cur]
-            if n >= 3:
-                return cur, n
-            return ch, len(char_codes.get(ch, "")) or 0
-        if cur in seen:
-            break
-        seen.add(cur)
-        nxt = split_map.get(cur)
-        if not nxt or nxt == cur:
-            break
-        cur = nxt
-    return cur, len(char_codes.get(ch, "")) or 0
-
-
-def natural_code(ch, char_codes):
-    """每字自然码 = 整字全码前 N 笔. 查不到码返回 None (该字不参与词组)."""
-    code = char_codes.get(ch)
-    if not code:
-        return None
-    _comp, n = first_component(ch, char_codes)
-    if n <= 2:
-        N = 4
-    elif n <= 5:
-        N = n
-    else:
-        N = 4
-    N = min(N, len(code))
-    return code[:N]
-
-
 def load_char_codes():
     """字 -> 第一个合法编码 (与 main 生成 char_codes 同逻辑).
-    typing_test.py 复用: 单字自然码 = natural_code(ch, load_char_codes())"""
+    typing_test.py 复用: 单字编码 = load_char_codes()[ch][:FIXED_STROKES]"""
     char_map = load_stroke(os.path.join(DATA, "stroke_official.dict.yaml"))
     char_codes = {}
     for ch, codes in char_map.items():
@@ -617,20 +561,18 @@ def main():
         if not all(c in COMMON_CHARS for c in word):
             skipped["rare_chars"] += 1
             continue
-        # 词组编码 (v1.4 视觉块): 每字自然码**连续拼接** (无空格!).
+        # 词组编码 (v1.5 固定 4 笔): 每字前 4 笔 (不足 4 笔的字打全) **连续拼接** (无空格!).
         # 为什么无空格: librime 编译词典时空格=多音节=拆成多个音节分别进 prism 键集合
         # (entry_collector.cc: CreateEntry 按空格 split raw_code, 逐个 syllabary.insert),
         # table_translator 只做整键前缀匹配不组合音节 → 空格编码的词组在 prism 里无整键,
         # 用户实测"确认打不出来、候选全是单字" (2026-08-17).
-        # 连续串 = 单个超长音节 = 整键进 prism = 前缀匹配直接出词 (v1.3 的成熟机制).
-        # 用户连续打自然码 (每字自然停笔 3~5 笔) 即出词, 无需切分键.
         codes = []
         for ch in word:
-            nc = natural_code(ch, char_codes)
-            if not nc:
+            fc = char_codes.get(ch)
+            if not fc:
                 codes = None
                 break
-            codes.append(nc)
+            codes.append(fc[:FIXED_STROKES])
         if codes is None:
             skipped["unknown_char"] += 1
             continue
@@ -650,7 +592,7 @@ def main():
             else:
                 w = f * PHRASE_SCALE               # 雾凇独有词: 缩放 (p50 对齐, 不挤压常用词)
             w = max(1, round(w * SCALE_UP))        # 提到单字量级 (同码决胜不被字频表碾压)
-            # 4-7 笔词组权重打折 (×0.001): 自然码 3-5 笔 → 2字词最短 6 笔, 与单字
+            # 6-7 笔词组权重打折 (×0.001): 含短字的词 (人们/十分) 码长 6-7 笔, 与单字
             # 6-7 笔全码同码决胜. 不打折则词组(jieba×717 几千万)碾压单字(字频表几百万),
             # 终端字打满全码掉出第一页 (实测 78 个: 挂/彩/韩…被土地/地址/城墙压).
             # 打折后单字第一、词组仍在第一页; 8+ 笔码与单字空间隔离, 不打折.
@@ -683,15 +625,18 @@ def main():
     for ch, code, w in short_entries:
         key = (ch, code)
         base_codes[key] = max(base_codes.get(key, 0), w)
+    # 4 笔终端字 (全码正好 4 笔) 抬到同码降权长字之上, 保证留位生效 (见 build_shortcodes)
+    for (ch, code) in list(base_codes):
+        if code in TERMINAL_FLOOR and char_codes.get(ch) == code:
+            base_codes[(ch, code)] = max(base_codes[(ch, code)], TERMINAL_FLOOR[code])
     print("      简码条数:", len(short_entries),
           "(" + ", ".join(f"{k} 笔 {v}" for k, v in sorted(short_stats.items())) + ")")
 
     # ---- 落盘 (按权重降序, RIME by_weight 会重排, 这里排序只为确定性) ----
-    # stem 列 = 该字的全码 (v1.4 视觉块修正). librime 造词时 UnityTableEncoder::TranslateWord
-    # 先查 stem, 查到后由 TableEncoder::Encode 按公式取码 (公式 AaAb… 固定取每字前 4 笔) —
-    # stem 必须 >= 公式取码位数, 否则 3 笔自然码的字 (当/展/问) 公式取第 4 笔会越界.
-    # 全码长度 (6-30 笔) 恒 >= 4, 造词安全. 词组表是自然码连续串 (每字自然停笔),
-    # 自动造词是公式 4 笔制 — 两个体系并存: 词库词打自然码, 新学的词打 4 笔 (词库已覆盖日常).
+    # stem 列 = 该字的全码. librime 造词时 UnityTableEncoder::TranslateWord
+    # 先查 stem, 查到后由 TableEncoder::Encode 按公式取码 (公式 AaAb… 每字取前 4 笔);
+    # 全码不足 4 笔的字 (十/口/工) 越界坐标被跳过 (algo/encoder.cc:172 continue) →
+    # 取全码, 与词库词组「每字前 4 笔, 不足打全」同一规则. 新造词与词库词编码一致.
     # 没有 stem 列时它会枚举该字的全部编码 (含简码) 做 DFS, 而 DFS 上限只有 32 个组合
     # (algo/encoder.cc:15), 3/4 字词会被截断 → 学不到正确的码, 还会塞一堆短码垃圾条目.
     base_entries = [f"{ch}\t{code}\t{w}\t{char_codes.get(ch, code)}"
@@ -734,20 +679,20 @@ def main():
     schema = f"""# Rime schema: {SCHEMA_ID}
 # encoding: utf-8
 #
-# 笔画·增强: 五笔画 (横竖撇捺折) + 高频字 1~7 笔简码 + 词组(每字自然码+切分)
+# 笔画·增强: 五笔画 (横竖撇捺折) + 单字固定前 4 笔 (1~7 笔简码) + 词组(每字前 4 笔连续串)
 # 键位: h=s横 s=竖 p=撇 n=捺 z=折 (兼容 Mac 笔画排位 j/k/l/u/i)
 # 基于官方 rime-stroke 码表 + 雾凇词库词组表生成, 纯离线.
 # 由 scripts/build.py 自动生成, 勿手改; 想调整去改脚本.
 #
-# v1.4 词组改视觉块自然码 (v1.3 之后首个发布版, 含词频/A′ 演进) (每字按首部件自然停笔), 编码 = 自然码 + 空格.
-# 升级**必须清空用户词典** (编码格式从每字4笔变自然码+切分).
+# v1.5 固定 4 笔: 单字前 4 笔全量精确码, 词组每字前 4 笔 (不足 4 笔打全), 废弃 v1.4 自然码.
+# 升级**必须清空用户词典** (词组编码从自然码改回每字 4 笔).
 
 schema:
   schema_id: {SCHEMA_ID}
   name: "{SCHEMA_NAME}"
-  version: "1.4.0"
+  version: "1.5.0"
   description: |
-    五筆畫 (橫豎撇捺折) + 高頻字簡碼(1~7筆) + 詞組(每字自然碼)
+    五筆畫 (橫豎撇捺折) + 單字固定前4筆 + 詞組(每字前4筆)
     h,s,p,n,z = 橫、豎、撇、捺、折
 
 switches:

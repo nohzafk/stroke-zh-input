@@ -7,3 +7,5 @@ tools/build_predict
 .DS_Store
 # 构建中间产物
 build/
+# Python 缓存
+__pycache__/
